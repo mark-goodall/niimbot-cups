@@ -84,12 +84,19 @@ KNOWN_LABELS = {
 }
 LABELS_CONF = "/etc/cups/niimbot-labels.conf"
 
+# NIIMBOT_DEBUG=1 logs every packet sent and received (to stderr)
+DEBUG = bool(os.environ.get("NIIMBOT_DEBUG"))
+
 
 def log(level, msg):
     print(f"{level}: {msg}", file=sys.stderr, flush=True)
 
 
 class PrinterError(Exception):
+    pass
+
+
+class PrinterNotPrinting(PrinterError):
     pass
 
 
@@ -226,6 +233,8 @@ class Printer:
         self.t.close()
 
     def send(self, cmd, data=b"\x01"):
+        if DEBUG:
+            log("DEBUG", f"tx 0x{cmd:02x} {bytes(data).hex()}")
         self.t.write(encode_packet(cmd, data))
 
     def transceive(self, cmd, data=b"\x01", expect=None, timeout=2.0):
@@ -238,6 +247,8 @@ class Printer:
                 raise PrinterError(f"no reply to command 0x{cmd:02x}")
             self.buf += self.t.read(remaining)
             for rcmd, rdata in split_packets(self.buf):
+                if DEBUG:
+                    log("DEBUG", f"rx 0x{rcmd:02x} {rdata.hex()}{'' if rcmd in expect else ' (unexpected)'}")
                 if rcmd in expect:
                     return rdata
                 if rcmd == IN_NOT_SUPPORTED:
@@ -310,23 +321,40 @@ class Printer:
                 self.ok(PRINT_QUANTITY, struct.pack(">H", qty), IN_PRINT_QUANTITY)
                 self.t.write(b"".join(image_packets(rows)))
                 self.ok(PAGE_END, b"\x01", IN_PAGE_END)
+                try:
+                    self.wait_printed(done + qty, total, progress)
+                except PrinterNotPrinting as e:
+                    e.printed = done
+                    raise
                 done += qty
-                self.wait_printed(done, total, progress)
         finally:
             self.end_print()
 
-    def wait_printed(self, target, total, progress, timeout=30.0):
-        deadline = time.monotonic() + timeout
-        last = None
-        while time.monotonic() < deadline:
+    def wait_printed(self, target, total, progress, timeout=30.0, stall=5.0):
+        """Poll until the printer's page counter reaches target.
+
+        A switched-off D110 still answers over USB (the cable powers its MCU) and
+        accepts the whole job, but its status never moves. Real printing changes the
+        progress within half a second, so no change at all for `stall` seconds means
+        the printer is not printing.
+        """
+        start = time.monotonic()
+        first = last = None
+        while time.monotonic() - start < timeout:
             st = self.print_status()
             if st["error"]:
                 raise PrinterError(f"print error code {st['error']}")
-            if progress and (st["page"], st["print"]) != last:
+            now = (st["page"], st["print"], st["feed"])
+            if progress and now != last:
                 progress(st, total)
-                last = (st["page"], st["print"])
+            last = now
+            first = first or now
             if st["page"] >= target:
                 return
+            if now == first and time.monotonic() - start > stall:
+                raise PrinterNotPrinting(
+                    "Printer accepted the label but did not start printing; it is probably "
+                    "switched off (over USB it still answers when off). Press its power button.")
             time.sleep(0.3)
         raise PrinterError(f"timed out waiting for label {target} of {total}")
 
@@ -652,7 +680,21 @@ def run_backend(argv):
             log("INFO", f"Printing label {min(s['page'] + 1, total)} of {total}")
             print(f"ATTR: job-impressions-completed={s['page']}", file=sys.stderr)
 
-        p.print_job(jobs, density, label_type, progress)
+        while True:
+            try:
+                p.print_job(jobs, density, label_type, progress)
+                break
+            except PrinterNotPrinting as e:
+                if e.printed:
+                    raise
+                # Nothing came out, so the whole job can be resent once it is switched on.
+                print("STATE: +offline-report", file=sys.stderr)
+                log("WARNING", str(e))
+                log("INFO", "Printer is switched off - press its power button")
+                p.close()
+                time.sleep(10)
+                p = connect_with_retry(uri)
+        print("STATE: -offline-report", file=sys.stderr)
         st["rfid"] = p.rfid()
         report_cups_status(st)
         log("INFO", "Ready to print.")

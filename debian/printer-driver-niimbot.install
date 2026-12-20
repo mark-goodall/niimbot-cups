@@ -1,0 +1,2 @@
+ppd/niimbot-d110.ppd usr/share/ppd/niimbot
+debian/niimbot-labels.conf etc/cups

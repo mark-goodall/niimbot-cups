@@ -1,0 +1,69 @@
+# Build the Debian packages and publish them as a GitHub release when a
+# semantic-version tag (v1.2.3, or v1.2.3-rc.1 for a pre-release) is pushed.
+name: release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  deb:
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential debhelper python3 lintian git ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Set version
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; else tag=v0.0.0-dev.$GITHUB_RUN_NUMBER; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "deb=$(tools/set_version.sh "$tag")" >> "$GITHUB_OUTPUT"
+
+      - name: Check generated files are up to date
+        run: |
+          python3 tools/gen_files.py
+          git -c safe.directory='*' diff --exit-code ppd glabels
+
+      - name: Build packages
+        run: |
+          dpkg-buildpackage -us -uc -b
+          mkdir dist
+          mv ../*.deb ../*.buildinfo ../*.changes dist/
+
+      - name: Lintian
+        run: lintian --fail-on error --info dist/*.changes
+
+      - name: Install test
+        run: |
+          apt-get install -y --no-install-recommends ./dist/*.deb glabels cups-client
+          test "$(stat -c %a /usr/lib/cups/backend/niimbot)" = 744
+          test -f /usr/share/libglabels-3.0/templates/niimbot-d110.template
+          cupstestppd -q /usr/share/ppd/niimbot/niimbot-d110.ppd
+          niimbot --help
+          /usr/lib/cups/backend/niimbot | grep -q '^direct niimbot '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debs-${{ steps.version.outputs.deb }}
+          path: dist/*.deb
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.deb
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true

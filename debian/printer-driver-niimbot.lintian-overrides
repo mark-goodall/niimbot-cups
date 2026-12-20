@@ -1,0 +1,3 @@
+# Not world-executable so cupsd runs the backend as root (needed for the
+# serial port and Bluetooth sockets), as for the cups package's own backends.
+printer-driver-niimbot: non-standard-executable-perm 0744 != 0755 [usr/lib/cups/backend/niimbot]

@@ -1,0 +1,27 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	python3 tools/gen_files.py
+	sed '1s|^#!.*|#!/usr/bin/python3|' niimbot > debian/niimbot.py3
+
+override_dh_auto_test:
+	python3 -m py_compile debian/niimbot.py3
+	rm -rf debian/__pycache__
+
+override_dh_install:
+	dh_install
+	install -D -m 0755 debian/niimbot.py3 debian/printer-driver-niimbot/usr/lib/cups/backend/niimbot
+	install -D -m 0755 debian/niimbot.py3 debian/printer-driver-niimbot/usr/bin/niimbot
+
+override_dh_auto_clean:
+	rm -f debian/niimbot.py3
+	rm -rf debian/__pycache__
+
+# cupsd runs backends that are not world-executable as root, which the
+# backend needs to open /dev/ttyACM* and Bluetooth sockets.
+override_dh_fixperms:
+	dh_fixperms
+	chmod 0744 debian/printer-driver-niimbot/usr/lib/cups/backend/niimbot

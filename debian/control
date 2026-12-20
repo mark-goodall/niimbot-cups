@@ -1,0 +1,36 @@
+Source: niimbot-cups
+Section: misc
+Priority: optional
+Maintainer: Mark Goodall <mark.goodall@gmail.com>
+Build-Depends: debhelper-compat (= 13), python3:any
+Standards-Version: 4.6.2
+Homepage: https://github.com/mark-goodall/niimbot-cups
+Vcs-Browser: https://github.com/mark-goodall/niimbot-cups
+Vcs-Git: https://github.com/mark-goodall/niimbot-cups.git
+Rules-Requires-Root: no
+
+Package: printer-driver-niimbot
+Architecture: all
+Section: text
+Depends: ${misc:Depends}, python3 (>= 3.8), cups, cups-filters
+Recommends: glabels-data-niimbot
+Suggests: bluez, glabels
+Description: CUPS driver for Niimbot D110 label printers
+ CUPS backend and PPD for the Niimbot D110 thermal label printer, connected
+ over USB or Bluetooth (RFCOMM). The backend reads the label roll's RFID tag
+ and reports the labels left as a CUPS supply level, and picks the label
+ type from it.
+ .
+ Also installs the niimbot command-line tool for printer status and test
+ prints.
+
+Package: glabels-data-niimbot
+Architecture: all
+Section: graphics
+Depends: ${misc:Depends}
+Recommends: glabels
+Enhances: glabels
+Description: glabels templates for Niimbot D110 labels
+ Label templates for the 12, 14 and 15 mm wide rolls used by the Niimbot
+ D110 label printer, with the 12 mm printable strip marked. They appear in
+ glabels under the brand "Niimbot".

@@ -1,0 +1,57 @@
+.TH NIIMBOT 1 "December 2026" "niimbot-cups" "User Commands"
+.SH NAME
+niimbot \- status and test prints for Niimbot D110 label printers
+.SH SYNOPSIS
+.B niimbot status
+.RI [ URI ]
+.br
+.B niimbot print
+.RB [ \-\-density
+.IR N ]
+.RB [ \-\-copies
+.IR N ]
+.RB [ \-\-label\-type
+.IR N ]
+.RB [ \-\-rotate
+.IR auto | yes | no ]
+.I URI FILE
+.SH DESCRIPTION
+.B niimbot
+talks to a Niimbot D110 over USB or Bluetooth. The same program is the CUPS
+backend
+.IR /usr/lib/cups/backend/niimbot .
+.PP
+.B status
+shows the model, firmware, battery, lid state, and the label roll read from its
+RFID tag: labels left, barcode, serial and label type. Without a URI it uses the
+first USB printer.
+.PP
+.B print
+prints a PBM image or a CUPS raster file. Landscape images are turned so their
+left edge feeds out first, as CUPS jobs are.
+.SH URIS
+.TP
+.B niimbot:/dev/serial/by\-id/usb\-YICHIP3121_...
+USB. The user needs to be in the
+.B dialout
+group.
+.TP
+.B niimbot://bt/AA:BB:CC:DD:EE:FF
+Bluetooth RFCOMM channel 1; no pairing needed.
+.SH FILES
+.TP
+.I /etc/cups/niimbot\-labels.conf
+Label sizes by roll barcode.
+.TP
+.I /usr/share/ppd/niimbot/niimbot\-d110.ppd
+PPD for the CUPS queue.
+.SH ENVIRONMENT
+.TP
+.B NIIMBOT_DEBUG
+If set, log every packet sent and received to stderr.
+.SH NOTES
+The D110 switches itself off when idle. Over USB it still answers when off but
+does not print; press its power button.
+.SH SEE ALSO
+.BR lpadmin (8),
+.BR glabels\-3 (1)
