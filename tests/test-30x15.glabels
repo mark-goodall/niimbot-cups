@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<Glabels-document xmlns="http://glabels.org/xmlns/3.0/">
+  <Template brand="Niimbot" part="D110-30x15" size="Other" width="30mm" height="15mm" description="D110 label 15 x 30 mm">
+    <Meta category="label"/>
+    <Label-rectangle id="0" width="30mm" height="15mm" round="1.5mm" x_waste="0mm" y_waste="0mm">
+      <Markup-rect x1="0mm" y1="1.5mm" w="30mm" h="12mm" r="0mm"/>
+      <Layout nx="1" ny="1" x0="0mm" y0="0mm" dx="30mm" dy="15mm"/>
+    </Label-rectangle>
+  </Template>
+  <Objects id="0" rotate="False">
+    <Object-box x="0.5mm" y="1.75mm" w="29mm" h="11.5mm" line_width="0.3mm" line_color="0x000000ff" fill_color="0x00000000" a0="1" a1="0" a2="0" a3="1" a4="0" a5="0"/>
+    <Object-text x="1.5mm" y="2.2mm" w="27mm" h="4.5mm" justify="Center" valign="Top" auto_shrink="False" a0="1" a1="0" a2="0" a3="1" a4="0" a5="0">
+      <Span font_family="DejaVu Sans" font_size="9" font_weight="Bold" font_italic="False" color="0x000000ff" line_spacing="1">glabels D110</Span>
+    </Object-text>
+    <Object-barcode x="2mm" y="6.4mm" w="26mm" h="5.2mm" style="Code39" backend="built-in" text="True" checksum="False" color="0x000000ff" data="D110" a0="1" a1="0" a2="0" a3="1" a4="0" a5="0"/>
+  </Objects>
+</Glabels-document>

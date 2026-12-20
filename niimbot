@@ -1,0 +1,743 @@
+#!/usr/bin/env python3
+"""CUPS backend and command-line tool for Niimbot D110 label printers.
+
+Standard library only, so cupsd can run it with the system python3.
+
+As a CUPS backend (installed as /usr/lib/cups/backend/niimbot):
+    niimbot                                  device discovery
+    niimbot JOB USER TITLE COPIES OPTS [FILE]
+        reads CUPS raster (or a CUPS command file) and prints it.
+
+Device URIs:
+    niimbot:/dev/serial/by-id/usb-YICHIP3121_...-if00   USB
+    niimbot://bt/05:16:F8:35:89:64                      Bluetooth (RFCOMM)
+
+As a tool:
+    niimbot status [URI]
+    niimbot print [--density N] [--copies N] URI FILE.pbm|FILE.ras
+
+Protocol reference: niimbluelib (MultiMote), D110PrintTask.
+"""
+
+import glob
+import os
+import re
+import select
+import socket
+import struct
+import sys
+import termios
+import time
+import tty
+
+# CUPS backend exit codes
+CUPS_BACKEND_OK = 0
+CUPS_BACKEND_FAILED = 1
+CUPS_BACKEND_STOP = 4
+CUPS_BACKEND_CANCEL = 5
+
+PRINTHEAD_PX = 96
+DPI = 203
+
+# Model IDs reported by PrinterInfo(DeviceType), from niimbluelib printer_models.ts
+MODELS = {2304: "D110", 2305: "D110", 2320: "D110_M"}
+
+# Models whose lid byte reads 0 when open (niimbluelib invertedLidModels, D110 subset)
+INVERTED_LID = {2304}
+
+LABEL_TYPES = {1: "with gaps", 2: "black", 3: "continuous", 4: "perforated",
+               5: "transparent", 6: "PVC tag", 10: "black mark gap", 11: "heat shrink tube"}
+
+# Request -> response command IDs
+CONNECT, IN_CONNECT = 0xC1, 0xC2
+PRINTER_INFO = 0x40
+HEARTBEAT, IN_HEARTBEAT_ADV1 = 0xDC, 0xDD
+RFID_INFO, IN_RFID_INFO = 0x1A, 0x1B
+SET_DENSITY, IN_SET_DENSITY = 0x21, 0x31
+SET_LABEL_TYPE, IN_SET_LABEL_TYPE = 0x23, 0x33
+PRINT_START, IN_PRINT_START = 0x01, 0x02
+PRINT_CLEAR, IN_PRINT_CLEAR = 0x20, 0x30
+PAGE_START, IN_PAGE_START = 0x03, 0x04
+SET_PAGE_SIZE, IN_SET_PAGE_SIZE = 0x13, 0x14
+PRINT_QUANTITY, IN_PRINT_QUANTITY = 0x15, 0x16
+PRINT_BITMAP_ROW = 0x85
+PRINT_EMPTY_ROW = 0x84
+PAGE_END, IN_PAGE_END = 0xE3, 0xE4
+PRINT_STATUS, IN_PRINT_STATUS = 0xA3, 0xB3
+PRINT_END, IN_PRINT_END = 0xF3, 0xF4
+IN_NOT_SUPPORTED = 0x00
+
+# PrinterInfo keys; the response ID is 0x40 + key
+INFO_DENSITY = 1
+INFO_LABEL_TYPE = 3
+INFO_DEVICE_TYPE = 8
+INFO_SOFT_VERSION = 9
+INFO_BATTERY = 10
+INFO_SERIAL = 11
+INFO_HARD_VERSION = 12
+
+# Known rolls, keyed by RFID barcode: (width_mm, length_mm, description).
+# Width is across the print head, length is along the feed. Extra entries can be
+# added in /etc/cups/niimbot-labels.conf as "barcode width length description".
+KNOWN_LABELS = {
+    "02282280": (15, 30, "white, with gaps"),  # 252 per roll
+}
+LABELS_CONF = "/etc/cups/niimbot-labels.conf"
+
+
+def log(level, msg):
+    print(f"{level}: {msg}", file=sys.stderr, flush=True)
+
+
+class PrinterError(Exception):
+    pass
+
+
+# --- transports -------------------------------------------------------------
+
+
+class SerialTransport:
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+        tty.setraw(self.fd)
+        attrs = termios.tcgetattr(self.fd)
+        attrs[4] = attrs[5] = termios.B115200
+        termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+        termios.tcflush(self.fd, termios.TCIOFLUSH)
+
+    def write(self, data):
+        view = memoryview(data)
+        while view:
+            n = os.write(self.fd, view)
+            view = view[n:]
+
+    def read(self, timeout):
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        return os.read(self.fd, 4096) if r else b""
+
+    def close(self):
+        os.close(self.fd)
+
+
+class RfcommTransport:
+    def __init__(self, addr, channel=1):
+        self.sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+        self.sock.settimeout(15)
+        self.sock.connect((addr, channel))
+
+    def write(self, data):
+        self.sock.sendall(data)
+
+    def read(self, timeout):
+        r, _, _ = select.select([self.sock], [], [], timeout)
+        return self.sock.recv(4096) if r else b""
+
+    def close(self):
+        self.sock.close()
+
+
+def open_uri(uri):
+    m = re.fullmatch(r"niimbot://bt/([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})(?:\?channel=(\d+))?", uri)
+    if m:
+        return RfcommTransport(m.group(1).upper(), int(m.group(2) or 1))
+    m = re.fullmatch(r"niimbot:(/dev/\S+)", uri)
+    if m:
+        return SerialTransport(m.group(1))
+    raise PrinterError(f"unrecognised device URI {uri!r}")
+
+
+# --- packets ----------------------------------------------------------------
+
+
+def encode_packet(cmd, data=b"\x01"):
+    checksum = cmd ^ len(data)
+    for b in data:
+        checksum ^= b
+    return bytes((0x55, 0x55, cmd, len(data))) + bytes(data) + bytes((checksum, 0xAA, 0xAA))
+
+
+def split_packets(buf):
+    """Pull complete packets off the front of buf (a bytearray). Returns [(cmd, data)]."""
+    out = []
+    while True:
+        start = buf.find(b"\x55\x55")
+        if start < 0:
+            del buf[:max(0, len(buf) - 1)]
+            return out
+        del buf[:start]
+        if len(buf) < 4:
+            return out
+        n = buf[3]
+        if len(buf) < n + 7:
+            return out
+        cmd, data, checksum, tail = buf[2], bytes(buf[4:4 + n]), buf[4 + n], buf[5 + n:7 + n]
+        c = cmd ^ n
+        for b in data:
+            c ^= b
+        if c != checksum or tail != b"\xaa\xaa":
+            del buf[:2]  # not a real header; resynchronise
+            continue
+        out.append((cmd, data))
+        del buf[:n + 7]
+
+
+def bitmap_row_counts(row):
+    """Black pixel counts for a PrintBitmapRow packet, niimbluelib "auto" mode."""
+    chunk = PRINTHEAD_PX // 8 // 3
+    if len(row) <= chunk * 3:
+        return bytes(sum(bin(b).count("1") for b in row[i * chunk:(i + 1) * chunk]) for i in range(3))
+    total = sum(bin(b).count("1") for b in row)
+    return bytes((0, total & 0xFF, (total >> 8) & 0xFF))
+
+
+def image_packets(rows):
+    """Encode 1bpp rows (bytes, MSB = leftmost dot, 1 = black) into bitmap packets.
+
+    Identical consecutive rows are sent once with a repeat count, blank rows with
+    PrintEmptyRow, as niimbluelib's ImageEncoder does (without check-line packets,
+    but runs still break every 200 rows where it would put one).
+    """
+    out = []
+    y = 0
+    while y < len(rows):
+        row = rows[y]
+        n = 1
+        while y + n < len(rows) and (y + n) % 200 and rows[y + n] == row:
+            n += 1
+        if any(row):
+            out.append(encode_packet(PRINT_BITMAP_ROW,
+                                     struct.pack(">H", y) + bitmap_row_counts(row) + bytes((n,)) + row))
+        else:
+            out.append(encode_packet(PRINT_EMPTY_ROW, struct.pack(">HB", y, n)))
+        y += n
+    return out
+
+
+# --- printer client ---------------------------------------------------------
+
+
+class Printer:
+    def __init__(self, transport):
+        self.t = transport
+        self.buf = bytearray()
+        self.model_id = None
+
+    def close(self):
+        self.t.close()
+
+    def send(self, cmd, data=b"\x01"):
+        self.t.write(encode_packet(cmd, data))
+
+    def transceive(self, cmd, data=b"\x01", expect=None, timeout=2.0):
+        expect = {expect} if isinstance(expect, int) else set(expect or ())
+        self.send(cmd, data)
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PrinterError(f"no reply to command 0x{cmd:02x}")
+            self.buf += self.t.read(remaining)
+            for rcmd, rdata in split_packets(self.buf):
+                if rcmd in expect:
+                    return rdata
+                if rcmd == IN_NOT_SUPPORTED:
+                    raise PrinterError(f"command 0x{cmd:02x} not supported")
+
+    def ok(self, cmd, data, expect):
+        if not self.transceive(cmd, data, expect)[0]:
+            raise PrinterError(f"printer rejected command 0x{cmd:02x}")
+
+    def connect(self):
+        self.transceive(CONNECT, b"\x01", IN_CONNECT)
+        self.model_id = self.info_int(INFO_DEVICE_TYPE)
+
+    def info(self, key):
+        return self.transceive(PRINTER_INFO, bytes((key,)), PRINTER_INFO + key)
+
+    def info_int(self, key):
+        return int.from_bytes(self.info(key), "big")
+
+    def heartbeat(self):
+        d = self.transceive(HEARTBEAT, b"\x01", IN_HEARTBEAT_ADV1)
+        hb = {}
+        if len(d) == 10:  # D110
+            hb["lid_closed"] = d[8] == 0
+            hb["battery"] = d[9]
+        elif len(d) in (13, 19):
+            i = 9 if len(d) == 13 else 15
+            hb["lid_closed"] = d[i] == 0
+            hb["battery"] = d[i + 1]
+            hb["paper_inserted"] = d[i + 2] == 0
+            hb["rfid_ok"] = d[i + 3] != 0
+        if "lid_closed" in hb and self.model_id in INVERTED_LID:
+            hb["lid_closed"] = not hb["lid_closed"]
+        if hb.get("battery") is not None and hb["battery"] <= 4:
+            hb["battery"] *= 25
+        return hb
+
+    def rfid(self):
+        d = self.transceive(RFID_INFO, b"\x01", IN_RFID_INFO)
+        if len(d) <= 1:
+            return None
+        uuid = d[0:8].hex()
+        i = 8
+        barcode = d[i + 1:i + 1 + d[i]].decode(errors="replace")
+        i += 1 + d[i]
+        serial = d[i + 1:i + 1 + d[i]].decode(errors="replace")
+        i += 1 + d[i]
+        total, used, ltype = struct.unpack_from(">HHB", d, i)
+        return {"uuid": uuid, "barcode": barcode, "serial": serial,
+                "total": total, "used": used, "type": ltype}
+
+    def print_status(self):
+        d = self.transceive(PRINT_STATUS, b"\x01", IN_PRINT_STATUS)
+        page, prog1, prog2 = struct.unpack_from(">HBB", d)
+        return {"page": page, "print": prog1, "feed": prog2,
+                "error": d[6] if len(d) == 10 else 0}
+
+    def print_job(self, pages, density, label_type, progress=None):
+        """pages: list of (rows, quantity). rows: list of 12-byte rows, feed order."""
+        total = sum(q for _, q in pages)
+        self.ok(SET_DENSITY, bytes((density,)), IN_SET_DENSITY)
+        self.ok(SET_LABEL_TYPE, bytes((label_type,)), IN_SET_LABEL_TYPE)
+        self.ok(PRINT_START, b"\x01", IN_PRINT_START)
+        try:
+            done = 0
+            for rows, qty in pages:
+                self.ok(PRINT_CLEAR, b"\x01", IN_PRINT_CLEAR)
+                self.ok(PAGE_START, b"\x01", IN_PAGE_START)
+                self.ok(SET_PAGE_SIZE, struct.pack(">HH", len(rows), PRINTHEAD_PX), IN_SET_PAGE_SIZE)
+                self.ok(PRINT_QUANTITY, struct.pack(">H", qty), IN_PRINT_QUANTITY)
+                self.t.write(b"".join(image_packets(rows)))
+                self.ok(PAGE_END, b"\x01", IN_PAGE_END)
+                done += qty
+                self.wait_printed(done, total, progress)
+        finally:
+            self.end_print()
+
+    def wait_printed(self, target, total, progress, timeout=30.0):
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            st = self.print_status()
+            if st["error"]:
+                raise PrinterError(f"print error code {st['error']}")
+            if progress and (st["page"], st["print"]) != last:
+                progress(st, total)
+                last = (st["page"], st["print"])
+            if st["page"] >= target:
+                return
+            time.sleep(0.3)
+        raise PrinterError(f"timed out waiting for label {target} of {total}")
+
+    def end_print(self):
+        # PrintEnd is refused (0) while the last label is still feeding
+        for _ in range(20):
+            try:
+                if self.transceive(PRINT_END, b"\x01", IN_PRINT_END)[0]:
+                    return
+            except PrinterError:
+                pass
+            time.sleep(0.25)
+
+
+# --- label catalogue ----------------------------------------------------------
+
+
+def load_labels():
+    labels = dict(KNOWN_LABELS)
+    try:
+        with open(LABELS_CONF) as f:
+            for line in f:
+                parts = line.split(None, 3)
+                if len(parts) >= 3 and not parts[0].startswith("#"):
+                    labels[parts[0]] = (float(parts[1]), float(parts[2]),
+                                        parts[3].strip() if len(parts) > 3 else "")
+    except (OSError, ValueError):
+        pass
+    return labels
+
+
+# --- CUPS raster ------------------------------------------------------------
+
+RASTER_HEADER_SIZE = 1796
+CSPACE_W, CSPACE_K, CSPACE_SW = 0, 3, 18
+
+
+class RasterPage:
+    def __init__(self, hdr, endian):
+        def u32(off):
+            return struct.unpack_from(endian + "I", hdr, off)[0]
+
+        self.hw_res = (u32(276), u32(280))
+        self.num_copies = u32(340)
+        self.page_size_pt = (u32(352), u32(356))
+        self.width = u32(372)
+        self.height = u32(376)
+        self.media_type = u32(380)
+        self.bits_per_color = u32(384)
+        self.bits_per_pixel = u32(388)
+        self.bytes_per_line = u32(392)
+        self.color_order = u32(396)
+        self.color_space = u32(400)
+        self.num_colors = u32(420)
+        self.integers = struct.unpack_from(endian + "16I", hdr, 452)
+        self.page_size_name = hdr[1732:1796].split(b"\0")[0].decode(errors="replace")
+        self.lines = []
+
+
+def read_raster(stream):
+    """Parse a CUPS raster stream (v1/v3 uncompressed or v2 compressed)."""
+    sync = stream.read(4)
+    endian = {b"RaSt": ">", b"tSaR": "<", b"RaS2": ">", b"2SaR": "<",
+              b"RaS3": ">", b"3SaR": "<"}.get(sync)
+    if endian is None:
+        raise PrinterError(f"not a CUPS raster stream (sync {sync!r})")
+    compressed = sync in (b"RaS2", b"2SaR")
+    pages = []
+    while True:
+        hdr = stream.read(RASTER_HEADER_SIZE)
+        if len(hdr) < RASTER_HEADER_SIZE:
+            return pages
+        page = RasterPage(hdr, endian)
+        if page.color_order != 0 or page.num_colors != 1 or page.bits_per_pixel not in (1, 8):
+            raise PrinterError(f"unsupported raster format: {page.bits_per_pixel} bpp, "
+                               f"{page.num_colors} colours, order {page.color_order}")
+        bpl = page.bytes_per_line
+        white = 0x00 if page.color_space == CSPACE_K else 0xFF
+        if compressed:
+            while len(page.lines) < page.height:
+                rep = stream.read(1)[0] + 1
+                line = bytearray()
+                while len(line) < bpl:
+                    c = stream.read(1)[0]
+                    if c == 128:
+                        line += bytes((white,)) * (bpl - len(line))
+                    elif c > 128:
+                        line += stream.read(257 - c)
+                    else:
+                        line += stream.read(1) * (c + 1)
+                page.lines.extend([bytes(line[:bpl])] * rep)
+            del page.lines[page.height:]
+        else:
+            data = stream.read(bpl * page.height)
+            page.lines = [data[i * bpl:(i + 1) * bpl] for i in range(page.height)]
+        pages.append(page)
+
+
+def raster_to_bitmap(page, threshold=50):
+    """Return (width, height, list of rows of booleans, True = black)."""
+    w, h = page.width, page.height
+    out = []
+    if page.bits_per_pixel == 1:
+        invert = page.color_space != CSPACE_K  # W/SW: 1 = white
+        for line in page.lines:
+            bits = int.from_bytes(line, "big")
+            nbits = len(line) * 8
+            out.append([bool((bits >> (nbits - 1 - x)) & 1) != invert for x in range(w)])
+    else:
+        cut = 255 * threshold // 100
+        if page.color_space == CSPACE_K:
+            out = [[v > cut for v in line[:w]] for line in page.lines]
+        else:
+            out = [[v < 255 - cut for v in line[:w]] for line in page.lines]
+    return w, h, out
+
+
+def bitmap_to_rows(w, h, px, rotate):
+    """Map a page bitmap to print-head rows (feed order), centred on the head.
+
+    rotate=True (landscape pages, the way label software draws D110 labels):
+    turn 90 degrees clockwise, as niimbluelib does for printDirection "left",
+    so the left edge of the page feeds out first.
+    Returns (rows, lost) where lost counts black dots cropped off the head.
+    """
+    if rotate:
+        cols, nrows = h, w
+        get = lambda r, c: px[h - 1 - c][r]
+    else:
+        cols, nrows = w, h
+        get = lambda r, c: px[r][c]
+    shift = (PRINTHEAD_PX - cols) // 2  # negative => crop both sides
+    lost = 0
+    rows = []
+    for r in range(nrows):
+        bits = 0
+        for c in range(cols):
+            if get(r, c):
+                x = c + shift
+                if 0 <= x < PRINTHEAD_PX:
+                    bits |= 1 << (PRINTHEAD_PX - 1 - x)
+                else:
+                    lost += 1
+        rows.append(bits.to_bytes(PRINTHEAD_PX // 8, "big"))
+    return rows, lost
+
+
+def read_pbm(path):
+    """Minimal P1/P4 reader for the CLI test path."""
+    with open(path, "rb") as f:
+        data = f.read()
+    tokens = re.findall(rb"(?:#[^\n]*\n|\s)*(\S+)", data[:256])
+    magic = tokens[0]
+    w, h = int(tokens[1]), int(tokens[2])
+    if magic == b"P4":
+        m = re.match(rb"P4(?:\s|#[^\n]*\n)+\d+(?:\s|#[^\n]*\n)+\d+\s", data)
+        raw = data[m.end():]
+        bpl = (w + 7) // 8
+        px = [[bool(raw[y * bpl + x // 8] & (0x80 >> (x % 8))) for x in range(w)] for y in range(h)]
+    elif magic == b"P1":
+        bits = re.sub(rb"#[^\n]*\n", b"", data)
+        bits = re.findall(rb"[01]", bits.split(None, 3)[3])
+        px = [[bits[y * w + x] == b"1" for x in range(w)] for y in range(h)]
+    else:
+        raise PrinterError("only P1/P4 PBM files are supported")
+    return w, h, px
+
+
+# --- status reporting -------------------------------------------------------
+
+
+def query_status(p):
+    st = {"model_id": p.model_id, "model": MODELS.get(p.model_id, f"unknown ({p.model_id})")}
+    st["serial"] = p.info(INFO_SERIAL).hex()
+    st["firmware"] = f"{p.info_int(INFO_SOFT_VERSION) / 100:.2f}"
+    st.update(p.heartbeat())
+    st["rfid"] = p.rfid()
+    return st
+
+
+def report_cups_status(st):
+    """Emit CUPS ATTR/STATE lines for marker levels and printer state."""
+    r = st.get("rfid")
+    if r and r["total"]:
+        left = max(0, r["total"] - r["used"])
+        pct = round(100 * left / r["total"])
+        label = load_labels().get(r["barcode"])
+        name = f"{label[0]:g}x{label[1]:g}mm labels" if label else f"Labels {r['barcode']}"
+        print(f"ATTR: marker-colors=#000000 marker-levels={pct} marker-low-levels=10 "
+              f"marker-high-levels=100 marker-names='\"{name}\"' marker-types=other",
+              file=sys.stderr)
+        print(f"ATTR: marker-message='\"{left} of {r['total']} labels left\"'", file=sys.stderr)
+        print("STATE: " + ("+" if pct <= 10 else "-") + "marker-supply-low-warning", file=sys.stderr)
+        print("STATE: -media-empty-error", file=sys.stderr)
+        log("INFO", f"{left} of {r['total']} labels left")
+    elif r is None:
+        print("ATTR: marker-levels=-1", file=sys.stderr)
+        log("INFO", "No RFID tag read from the label roll")
+    if st.get("lid_closed") is False:
+        print("STATE: +cover-open-error", file=sys.stderr)
+    else:
+        print("STATE: -cover-open-error", file=sys.stderr)
+    sys.stderr.flush()
+
+
+def print_status_text(st):
+    print(f"Model:     {st['model']} (id {st['model_id']}), firmware {st['firmware']}, serial {st['serial']}")
+    if "battery" in st:
+        print(f"Battery:   {st['battery']}%")
+    if "lid_closed" in st:
+        print(f"Lid:       {'closed' if st['lid_closed'] else 'OPEN'}")
+    r = st["rfid"]
+    if r:
+        label = load_labels().get(r["barcode"])
+        size = f"{label[0]:g} x {label[1]:g} mm {label[2]}".rstrip() if label else "unknown size"
+        print(f"Labels:    {r['total'] - r['used']} of {r['total']} left ({r['used']} used)")
+        print(f"Roll:      barcode {r['barcode']}, serial {r['serial']}, {size}, "
+              f"type {r['type']} ({LABEL_TYPES.get(r['type'], 'unknown')})")
+    else:
+        print("Labels:    no RFID tag read")
+
+
+# --- discovery ----------------------------------------------------------------
+
+
+def discover():
+    for path in sorted(glob.glob("/dev/serial/by-id/*")):
+        if re.search(r"YICHIP|NIIMBOT", path, re.I):
+            print(f'direct niimbot:{path} "Niimbot D110 (USB)" "Niimbot D110 USB" '
+                  f'"MFG:NIIMBOT;MDL:D110;CMD:NIIMBOT;" ""')
+    # Paired Bluetooth printers. bluetoothctl may be missing or need a session bus;
+    # failures just mean no Bluetooth entries.
+    try:
+        import subprocess
+        out = subprocess.run(["bluetoothctl", "devices"], capture_output=True, text=True,
+                             timeout=5).stdout
+        for addr, name in re.findall(r"Device ((?:[0-9A-F]{2}:){5}[0-9A-F]{2}) (D110\S*)", out):
+            print(f'network niimbot://bt/{addr} "Niimbot D110 ({name})" "Niimbot D110 Bluetooth {name}" '
+                  f'"MFG:NIIMBOT;MDL:D110;CMD:NIIMBOT;" ""')
+    except Exception:
+        pass
+    print('direct niimbot "Unknown" "Niimbot label printer (USB or Bluetooth)"')
+
+
+# --- backend ----------------------------------------------------------------
+
+
+def connect_with_retry(uri, attempts=None):
+    n = 0
+    while True:
+        try:
+            p = Printer(open_uri(uri))
+            p.connect()
+            print("STATE: -connecting-to-device", file=sys.stderr)
+            return p
+        except (OSError, PrinterError) as e:
+            n += 1
+            if attempts is not None and n >= attempts:
+                raise
+            if n == 1:
+                print("STATE: +connecting-to-device", file=sys.stderr)
+            log("INFO", f"Waiting for printer ({e})")
+            time.sleep(10)
+
+
+def run_backend(argv):
+    uri = os.environ.get("DEVICE_URI", "")
+    copies = int(argv[4]) if argv[4].isdigit() else 1
+    stream = open(argv[6], "rb") if len(argv) > 6 else sys.stdin.buffer
+    first = stream.peek(32)[:32] if hasattr(stream, "peek") else b""
+
+    if first.startswith(b"#CUPS-COMMAND"):
+        commands = stream.read().decode(errors="replace").splitlines()[1:]
+        p = connect_with_retry(uri, attempts=3)
+        try:
+            if any(c.strip() == "ReportLevels" for c in commands):
+                report_cups_status(query_status(p))
+        finally:
+            p.close()
+        return CUPS_BACKEND_OK
+
+    pages = read_raster(stream)
+    if not pages:
+        log("ERROR", "No pages in job")
+        return CUPS_BACKEND_FAILED
+
+    p = connect_with_retry(uri)
+    try:
+        st = query_status(p)
+        report_cups_status(st)
+        if st.get("lid_closed") is False:
+            log("ERROR", "Printer lid is open")
+            return CUPS_BACKEND_STOP
+        rfid = st["rfid"]
+        label = load_labels().get(rfid["barcode"]) if rfid else None
+
+        jobs = []
+        density = label_type = None
+        for n, pg in enumerate(pages, 1):
+            w, h, px = raster_to_bitmap(pg, threshold=pg.integers[1] or 50)
+            rotate = w > h
+            rows, lost = bitmap_to_rows(w, h, px, rotate)
+            length_mm = len(rows) * 25.4 / pg.hw_res[0]
+            if lost:
+                log("WARNING", f"Page {n}: {lost} black dots fall outside the 12 mm print head and were cropped")
+            if label and abs(length_mm - label[1]) > 1.5:
+                log("WARNING", f"Page {n} is {length_mm:.1f} mm long but the loaded roll is "
+                               f"{label[0]:g}x{label[1]:g} mm")
+            qty = pg.num_copies if pg.num_copies > 0 else copies
+            jobs.append((rows, qty))
+            density = density or (pg.integers[0] or 2)
+            label_type = label_type or pg.media_type
+            log("DEBUG", f"Page {n}: {w}x{h} px at {pg.hw_res[0]} dpi ({pg.page_size_name}), "
+                         f"rotate={rotate}, {len(rows)} rows, {qty} copies")
+
+        if not label_type:  # MediaType=Auto: use the roll's RFID type
+            label_type = rfid["type"] if rfid and rfid["type"] in LABEL_TYPES else 1
+        density = max(1, min(3, density))
+        log("INFO", f"Printing {sum(q for _, q in jobs)} label(s), density {density}, "
+                    f"label type {label_type}")
+
+        def progress(s, total):
+            log("INFO", f"Printing label {min(s['page'] + 1, total)} of {total}")
+            print(f"ATTR: job-impressions-completed={s['page']}", file=sys.stderr)
+
+        p.print_job(jobs, density, label_type, progress)
+        st["rfid"] = p.rfid()
+        report_cups_status(st)
+        log("INFO", "Ready to print.")
+        return CUPS_BACKEND_OK
+    except PrinterError as e:
+        log("ERROR", str(e))
+        return CUPS_BACKEND_FAILED
+    finally:
+        p.close()
+
+
+# --- command line -------------------------------------------------------------
+
+
+def default_uri():
+    for path in sorted(glob.glob("/dev/serial/by-id/*")):
+        if re.search(r"YICHIP|NIIMBOT", path, re.I):
+            return f"niimbot:{path}"
+    raise PrinterError("no USB printer found; give a URI such as niimbot://bt/AA:BB:CC:DD:EE:FF")
+
+
+def cli(argv):
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="niimbot", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("status", help="show printer and label roll status")
+    s.add_argument("uri", nargs="?")
+    s = sub.add_parser("print", help="print a PBM image or CUPS raster file")
+    s.add_argument("uri")
+    s.add_argument("file")
+    s.add_argument("--density", type=int, default=2)
+    s.add_argument("--copies", type=int, default=1)
+    s.add_argument("--label-type", type=int, default=0, help="0 = from RFID")
+    s.add_argument("--rotate", choices=["auto", "yes", "no"], default="auto")
+    args = ap.parse_args(argv[1:])
+
+    try:
+        p = Printer(open_uri(args.uri or default_uri()))
+        p.connect()
+        try:
+            st = query_status(p)
+            if args.cmd == "status":
+                print_status_text(st)
+                return 0
+            if args.file.endswith((".pbm", ".PBM")):
+                bitmaps = [read_pbm(args.file)]
+            else:
+                with open(args.file, "rb") as f:
+                    bitmaps = [raster_to_bitmap(pg) for pg in read_raster(f)]
+            jobs = []
+            for w, h, px in bitmaps:
+                rotate = w > h if args.rotate == "auto" else args.rotate == "yes"
+                rows, lost = bitmap_to_rows(w, h, px, rotate)
+                if lost:
+                    print(f"warning: {lost} black dots cropped", file=sys.stderr)
+                jobs.append((rows, args.copies))
+            ltype = args.label_type or (st["rfid"]["type"] if st["rfid"] else 1)
+            t0 = time.monotonic()
+            p.print_job(jobs, args.density, ltype,
+                        lambda s, t: print(f"label {s['page']}/{t} print {s['print']}% feed {s['feed']}%"))
+            print(f"done in {time.monotonic() - t0:.1f} s")
+            r = p.rfid()
+            if r:
+                print(f"{r['total'] - r['used']} of {r['total']} labels left")
+            return 0
+        finally:
+            p.close()
+    except (OSError, PrinterError) as e:
+        print(f"niimbot: {e}", file=sys.stderr)
+        return 1
+
+
+def main(argv):
+    if os.path.basename(argv[0]) == "niimbot" and "/backend/" in os.path.realpath(argv[0]) \
+            or os.environ.get("DEVICE_URI"):
+        if len(argv) == 1:
+            discover()
+            return CUPS_BACKEND_OK
+        if len(argv) in (6, 7):
+            return run_backend(argv)
+        print("Usage: niimbot job-id user title copies options [file]", file=sys.stderr)
+        return CUPS_BACKEND_FAILED
+    return cli(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
